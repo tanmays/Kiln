@@ -122,6 +122,8 @@ extension EnvironmentValues {
 struct KHostView: View {
     let value: KStructValue
     let interp: KInterpreter
+    /// Where this view sits in the program's view tree; see `KRenderer.path`.
+    var path = ""
     @StateObject private var storage = KViewStorage()
     @SwiftUI.Environment(\.dismiss) private var dismiss
     @SwiftUI.Environment(\.colorScheme) private var colorScheme
@@ -131,7 +133,7 @@ struct KHostView: View {
         storage.prepare(value, interp)
         storage.setEnvironment(value, dismiss: dismiss, colorScheme: colorScheme, objects: objects, interp: interp)
         let tracker = KReadTracker()
-        let content = interp.renderBody(of: value, storage: storage, tracker: tracker)
+        let content = interp.renderBody(of: value, storage: storage, tracker: tracker, path: path)
         storage.observe(tracker.objects)
         return content
     }
@@ -142,6 +144,32 @@ struct KHostView: View {
 struct KLazyView: View {
     let make: () -> AnyView
     var body: some View { make() }
+}
+
+/// A program's button: the host's own view when it draws buttons itself
+/// (`kilnButtons`), a plain SwiftUI button otherwise.
+struct KButtonView: View {
+    let button: KilnButton
+    @SwiftUI.Environment(\.kilnButtonHost) private var host
+
+    var body: some View {
+        if let hosted = host?(button) {
+            hosted
+        } else {
+            Button(role: button.role, action: button.action) { button.label }
+        }
+    }
+}
+
+struct KButtonHostKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (KilnButton) -> AnyView?)? = nil
+}
+
+extension EnvironmentValues {
+    var kilnButtonHost: (@MainActor (KilnButton) -> AnyView?)? {
+        get { self[KButtonHostKey.self] }
+        set { self[KButtonHostKey.self] = newValue }
+    }
 }
 
 /// A timer that calls back into interpreted code at a fixed interval.
@@ -203,7 +231,7 @@ struct KErrorView: View {
 // MARK: - Body evaluation
 
 extension KInterpreter {
-    func renderBody(of value: KStructValue, storage: KViewStorage?, tracker: KReadTracker?) -> AnyView {
+    func renderBody(of value: KStructValue, storage: KViewStorage?, tracker: KReadTracker?, path: String = "") -> AnyView {
         let ctx = KSelfContext(type: value.type, location: .box(KBox(.structV(value))), storage: storage)
         let env = KEnv(parent: globalEnv, selfContext: ctx)
         let saved = readTracker
@@ -215,7 +243,7 @@ extension KInterpreter {
         }
         do {
             let v = try entry { try runAccessor(bodyDecl.getter ?? [], env: env, returns: bodyDecl.type) }
-            return KRenderer(interp: self).render(.group(KBuiltins.asViews(v, self)))
+            return KRenderer(interp: self, path: path).render(.group(KBuiltins.asViews(v, self)))
         } catch {
             report(error)
             return AnyView(KErrorView(message: describeError(error)))
@@ -301,6 +329,18 @@ struct KSliderRange {
 @MainActor
 struct KRenderer {
     let interp: KInterpreter
+    /// The place in the program's view tree being drawn: a child's position in
+    /// its container and a row's id in its ForEach, carried into hosted views.
+    /// It is the same each time the same program draws the same values, which
+    /// is what lets a host find a button again (`KilnButton.id`).
+    var path = ""
+
+    /// This renderer, one step further down the tree.
+    func at(_ step: String) -> KRenderer {
+        var deeper = self
+        deeper.path += "/" + step
+        return deeper
+    }
 
     func render(_ v: KView) -> AnyView {
         switch v.kind {
@@ -312,7 +352,7 @@ struct KRenderer {
         case .switchBranch(let i, let vs): return AnyView(renderList(vs).id(i))
         case .image(let img): return AnyView(img)
         case .textConcat: return AnyView(text(v) ?? Text(""))
-        case .custom(let s): return AnyView(KHostView(value: s, interp: interp))
+        case .custom(let s): return AnyView(KHostView(value: s, interp: interp, path: path))
         case .primitive(let name, let args, let labels, let line):
             return primitive(name, KArgs(args: args, labels: labels), line)
         case .modified(let base, let m):
@@ -323,7 +363,7 @@ struct KRenderer {
     func renderList(_ vs: [KView]) -> AnyView {
         if vs.isEmpty { return AnyView(EmptyView()) }
         if vs.count == 1 { return render(vs[0]) }
-        return AnyView(ForEach(Array(vs.enumerated()), id: \.offset) { _, child in render(child) })
+        return AnyView(ForEach(Array(vs.enumerated()), id: \.offset) { index, child in at("\(index)").render(child) })
     }
 
     func content(_ f: KV?, _ args: [KV] = []) -> [KView] {
@@ -642,7 +682,7 @@ struct KRenderer {
             }
             return AnyView(Label { renderContent(a["title"] ?? a.unlabeled(0)) } icon: { renderContent(a["icon"] ?? a.unlabeled(1)) })
         case "Button":
-            return button(a)
+            return button(a, line)
         case "Toggle":
             let b = binding(a["isOn"]) ?? .constant(.bool(false))
             if let title = a.first.flatMap({ if case .string(let s) = $0 { return s }; return nil }) {
@@ -752,7 +792,7 @@ struct KRenderer {
         case "List":
             if let data = a.first, a.lastFunction != nil, a.firstIsUnlabeled, !isFunction(data) {
                 let rows = forEachRows(KArgs(args: a.args, labels: a.labels))
-                return AnyView(List { ForEach(rows) { row in renderList(row.views) } })
+                return AnyView(List { ForEach(rows) { row in at(row.step).renderList(row.views) } })
             }
             return AnyView(List { renderContent(a.lastFunction) })
         case "Form":
@@ -791,7 +831,7 @@ struct KRenderer {
             })
         case "ForEach":
             let rows = forEachRows(a)
-            return AnyView(ForEach(rows) { row in renderList(row.views) })
+            return AnyView(ForEach(rows) { row in at(row.step).renderList(row.views) })
         case "AsyncImage":
             return asyncImage(a)
         case "EmptyView":
@@ -880,7 +920,7 @@ struct KRenderer {
         return GridItem(size, spacing: g.spacing.map { CGFloat($0) })
     }
 
-    func button(_ a: KArgs) -> AnyView {
+    func button(_ a: KArgs, _ line: Int) -> AnyView {
         let title = a.first.flatMap { v -> String? in if case .string(let s) = v, a.firstIsUnlabeled { return s }; return nil }
         var actionFn: KV? = a["action"]
         var labelFn: KV? = a["label"]
@@ -891,17 +931,19 @@ struct KRenderer {
         }
         var role: ButtonRole? = nil
         if case .native(.implicit(let r, _))? = a["role"] { role = r == "destructive" ? .destructive : (r == "cancel" ? .cancel : nil) }
-        let run = action(actionFn)
+        let label: AnyView
         if let title {
             if let icon = a["systemImage"].flatMap({ string($0) }) {
-                return AnyView(Button(role: role, action: run) { Label(title, systemImage: icon) })
+                label = AnyView(Label(title, systemImage: icon))
+            } else {
+                label = AnyView(Text(title))
             }
-            return AnyView(Button(title, role: role, action: run))
+        } else if let lf = labelFn {
+            label = AnyView(KLazyView { renderContent(lf) })
+        } else {
+            label = AnyView(Text(string(a.first) ?? "Button"))
         }
-        if let lf = labelFn {
-            return AnyView(Button(role: role, action: run) { renderContent(lf) })
-        }
-        return AnyView(Button(role: role, action: run) { Text(string(a.first) ?? "Button") })
+        return AnyView(KButtonView(button: KilnButton(id: "\(path)#\(line)#\(title ?? "")", role: role, label: label, action: action(actionFn))))
     }
 
     func stepper(_ a: KArgs) -> AnyView {
@@ -980,6 +1022,9 @@ struct KRenderer {
 
     struct Row: Identifiable {
         let id: KV
+        /// The row's step in `path`: its id as text, or its position when the
+        /// id is a whole value too long to carry around.
+        let step: String
         let views: [KView]
     }
 
@@ -1019,7 +1064,8 @@ struct KRenderer {
                     }
                 }))
             }
-            rows.append(Row(id: ids[i], views: content(fn, [arg])))
+            let name = interp.describe(ids[i])
+            rows.append(Row(id: ids[i], step: name.count <= 64 ? name : "\(i)", views: content(fn, [arg])))
         }
         return rows
     }
@@ -1222,13 +1268,13 @@ struct KRenderer {
         guard case .primitive(_, let args, let labels, _) = node.kind else { return render(base) }
         let rows = forEachRows(KArgs(args: args, labels: labels))
         let interp = self.interp
-        var each = AnyView(ForEach(rows) { row in renderList(row.views) })
+        var each = AnyView(ForEach(rows) { row in at(row.step).renderList(row.views) })
         if case .function(let df)? = deleteFn {
-            each = AnyView(ForEach(rows) { row in renderList(row.views) }
+            each = AnyView(ForEach(rows) { row in at(row.step).renderList(row.views) }
                 .onDelete { offsets in interp.perform(df, [.native(.indexSet(offsets))]) })
         }
         if case .function(let mf)? = moveFn {
-            each = AnyView(ForEach(rows) { row in renderList(row.views) }
+            each = AnyView(ForEach(rows) { row in at(row.step).renderList(row.views) }
                 .onDelete(perform: deleteFn.flatMap { if case .function(let df) = $0 { return { offsets in interp.perform(df, [.native(.indexSet(offsets))]) } }; return nil })
                 .onMove { from, to in interp.perform(mf, [.native(.indexSet(from)), .int(to)]) })
         }

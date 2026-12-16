@@ -76,6 +76,35 @@ public enum Kiln {
         )
     }
 
+    /// Press one button of a program that is not on screen, for a host whose
+    /// buttons can't call back into a live view: a widget, where a tap runs an
+    /// app intent in a process that never drew the program. The program is run
+    /// with `network` and laid out at `size` without being shown, so it is the
+    /// same view tree the host drew, and the button `id` (a `KilnButton.id`
+    /// the host kept from `kilnButtons`) is found in it and pressed. What the
+    /// press changes reaches the session's `onChange` before this returns.
+    ///
+    /// - Returns: false when the program draws no button with that id, which
+    ///   is what a tap on a stale drawing comes to.
+    @MainActor
+    @discardableResult
+    public static func press(button id: String, in code: String, size: CGSize, network: KilnNetworkSession) -> Bool {
+        guard let view = run(code, network: network).view else { return false }
+        var action: (@MainActor () -> Void)?
+        let renderer = ImageRenderer(content: view
+            .kilnButtons { button in
+                if button.id == id, action == nil { action = button.action }
+                return nil
+            }
+            .frame(width: size.width, height: size.height))
+        renderer.scale = 1
+        // Drawing is what makes SwiftUI evaluate every view; the picture itself is not used.
+        _ = renderer.cgImage
+        guard let action else { return false }
+        action()
+        return true
+    }
+
     /// Which interpreter runs code. `.automatic` (the default) uses the modern
     /// engine — full Swift types, closures, SwiftUI state and controls — and
     /// hands code written in the original interpreter's guided dialect
@@ -225,6 +254,34 @@ public enum Kiln {
     @MainActor
     public static func unregister(_ name: String) {
         SwiftRunnerState.nativeBridges[name] = nil
+    }
+}
+
+// MARK: - Host buttons
+
+/// One `Button` of a running program, handed to a host that draws the
+/// program's buttons itself (`kilnButtons`).
+public struct KilnButton {
+    /// Names this button among the program's: where it sits in the view tree,
+    /// its source line and its title. The same each time the same program
+    /// draws the same values, so a host can keep it and press the button later
+    /// with `Kiln.press(button:in:size:network:)`.
+    public let id: String
+    public let role: ButtonRole?
+    /// What the program put inside the button.
+    public let label: AnyView
+    /// Runs the button's action in the program that drew it.
+    public let action: @MainActor () -> Void
+}
+
+extension View {
+    /// Let the host draw the buttons of the Kiln program inside this view. A
+    /// widget needs this: WidgetKit only runs a button made with an app
+    /// intent, so the host returns `Button(intent:)` around `label`, carrying
+    /// the button's `id`, and presses it from the intent with `Kiln.press`.
+    /// Return nil for a button Kiln should draw as usual.
+    public func kilnButtons(_ host: @escaping @MainActor (KilnButton) -> AnyView?) -> some View {
+        environment(\.kilnButtonHost, host)
     }
 }
 

@@ -198,7 +198,14 @@ public enum Kiln {
     @MainActor static var engine: Engine            // .automatic, .modern, .legacy
     @MainActor static var randomSeed: UInt64?
     @MainActor static var hostImageProvider: ((String) -> Image?)?
+    @MainActor static func press(button id: String, in code: String, size: CGSize, network: KilnNetworkSession) -> Bool
 }
+
+// A host that draws the program's buttons itself, such as a widget, whose
+// buttons only run an app intent: wrap `label` in `Button(intent:)` carrying
+// `id`, and press that id from the intent with `Kiln.press`.
+public struct KilnButton { let id: String; let role: ButtonRole?; let label: AnyView; let action: () -> Void }
+extension View { func kilnButtons(_ host: @escaping (KilnButton) -> AnyView?) -> some View }
 
 public struct KilnResult { let view: AnyView?; let consoleOutput: String; let errors: [String] }
 public struct KilnValidation { let errors: [String]; let warnings: [String]; var isValid: Bool }

@@ -459,6 +459,8 @@ struct KRenderer {
     func gradient(_ v: KView) -> AnyShapeStyle? {
         guard case .primitive(let name, let args, let labels, _) = v.kind else { return nil }
         let a = KArgs(args: args, labels: labels)
+        // `color.gradient`: SwiftUI works out the gradient itself.
+        if case .native(.color(let c))? = a["color"] { return AnyShapeStyle(c.gradient) }
         let colors = (a["colors"]?.asArray ?? gradientColors(a["gradient"]) ?? []).compactMap { color($0) }
         let stops = colors.isEmpty ? [Color.blue, .purple] : colors
         switch name {

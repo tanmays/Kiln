@@ -1093,7 +1093,7 @@ enum KBuiltins {
             if name == "host" { return u.host.map { .string($0) } ?? .nilValue }
             if name == "lastPathComponent" { return .string(u.lastPathComponent) }
         case .color(let c):
-            if name == "gradient" { return .view(.primitive("LinearGradient", [.array([.native(.color(c.opacity(0.8))), .native(.color(c))])], ["colors"], line: line)) }
+            if name == "gradient" { return .view(.primitive("LinearGradient", [.native(.color(c))], ["color"], line: line)) }
             if name == "description" { return .string(c.description) }
         case .font(let f):
             switch name {

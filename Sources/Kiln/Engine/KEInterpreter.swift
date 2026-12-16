@@ -7,6 +7,7 @@
 //  standard library live in KEBuiltins / KESwiftUI; rendering in KERenderer.
 //
 
+import Darwin
 import SwiftUI
 
 /// A declared user type with its members (extensions merged in).
@@ -100,10 +101,37 @@ final class KInterpreter {
 
     /// Steps left before the current entry (a body, an action) is stopped.
     var fuel = Int.max
-    /// Nested interpreted calls right now. Bounded well below the native
-    /// stack (iOS gives the main thread 1 MB), so runaway recursion is reported.
-    var callDepth = 0
+    /// Bound every re-entry into user code, including property reads and
+    /// initializers. A getter can recurse without ever calling a function.
+    private(set) var callDepth = 0
     let maxCallDepth = 160
+
+    /// Swift frames vary considerably with optimization and the device.
+    /// Leave space to report the error even in Debug on a small stack.
+    @inline(never)
+    private func hasStackForCall() -> Bool {
+        let thread = pthread_self()
+        let size = pthread_get_stacksize_np(thread)
+        let top = UInt(bitPattern: pthread_get_stackaddr_np(thread))
+        var marker: UInt8 = 0
+        return withUnsafePointer(to: &marker) { ptr in
+            let address = UInt(bitPattern: ptr)
+            // Sanitizers can store locals outside the actual stack. In
+            // that case the interpreter's independent depth cap applies.
+            guard address <= top, top - address < UInt(size) else { return true }
+            return top - address < UInt(size - min(192 * 1024, size / 3))
+        }
+    }
+
+    func beginCall(_ subject: @autoclosure () -> String) throws {
+        guard callDepth < maxCallDepth, hasStackForCall() else {
+            throw fail("Too much recursion in \(subject()). Check for calls or properties that refer back to themselves.")
+        }
+        callDepth += 1
+    }
+
+    func endCall() { callDepth -= 1 }
+
     var budget = 4_000_000
     /// Random numbers for the program: seeded by Kiln.randomSeed, else the system's.
     var rng = KilnRandom(seed: Kiln.randomSeed)
@@ -111,7 +139,11 @@ final class KInterpreter {
     /// A global variable changed: re-render everything.
     var onGlobalChange: (() -> Void)?
 
-    init(program: KEProgram) throws {
+    let network: KilnNetworkSession
+    weak var asyncFrame: KAsyncExecution?
+
+    init(program: KEProgram, network: KilnNetworkSession? = nil) throws {
+        self.network = network ?? KilnNetworkSession()
         self.program = program
         register(program.types, parent: nil)
         for t in program.types where t.kind == .extensionType { applyExtension(t) }
@@ -138,7 +170,10 @@ final class KInterpreter {
         case let t as KEThrown: msg = "Uncaught error: \(describe(t.value))"
         default: msg = "\(error)"
         }
-        if seen.insert(msg).inserted { errors.append(msg) }
+        if seen.insert(msg).inserted {
+            errors.append(msg)
+            network.reportRuntimeError(msg)
+        }
     }
 
     func warn(_ message: String) {
@@ -191,6 +226,9 @@ final class KInterpreter {
         t.attributes += d.attributes
         if d.attributes.contains(where: { $0.name == "Observable" }) { t.conformances.insert("ObservableObject") }
         for p in d.properties {
+            if p.isComputed, let wrapper = p.wrapper {
+                report(fail("Use @\(wrapper) on a stored property. Give '\(p.name)' an initial value or remove the wrapper.", p.line))
+            }
             if p.isStatic { t.staticDecls[p.name] = p }
             else if p.isComputed { t.computed[p.name] = p }
             else if d.kind == .extensionType { t.computed[p.name] = p }   // extensions can't add storage
@@ -216,6 +254,9 @@ final class KInterpreter {
         let ext = builtinExtensions[key] ?? KBuiltinExtension()
         builtinExtensions[key] = ext
         for p in d.properties {
+            if p.isComputed, let wrapper = p.wrapper {
+                report(fail("Use @\(wrapper) on a stored property. Give '\(p.name)' an initial value or remove the wrapper.", p.line))
+            }
             if p.isStatic { ext.staticDecls[p.name] = p } else { ext.computed[p.name] = p }
         }
         for m in d.methods {
@@ -253,7 +294,8 @@ final class KInterpreter {
         if decl.isComputed {
             let getter = decl
             globalEnv.vars[decl.name] = KBox(get: { [unowned self] in
-                (try? self.runAccessor(getter.getter ?? [], env: KEnv(parent: self.globalEnv), returns: getter.type)) ?? .nilValue
+                do { return try self.runAccessor(getter.getter ?? [], env: KEnv(parent: self.globalEnv), returns: getter.type) }
+                catch { self.report(error); return .nilValue }
             }, set: { _ in })
             return
         }
@@ -291,7 +333,8 @@ final class KInterpreter {
             if decl.isComputed {
                 let d = decl
                 env.vars[decl.name] = KBox(get: { [unowned self] in
-                    (try? self.runAccessor(d.getter ?? [], env: KEnv(parent: env), returns: d.type)) ?? .nilValue
+                    do { return try self.runAccessor(d.getter ?? [], env: KEnv(parent: env), returns: d.type) }
+                    catch { self.report(error); return .nilValue }
                 }, set: { _ in })
                 return .normal
             }
@@ -658,6 +701,8 @@ final class KInterpreter {
                 try self.runAccessor(p.getter ?? [], env: KEnv(parent: self.globalEnv, selfContext: ctx), returns: p.type)
             }, set: { [unowned self] v in
                 guard let setter = p.setter else { throw self.fail("'\(name)' is a get-only property") }
+                try self.beginCall("the '\(name)' setter")
+                defer { self.endCall() }
                 let env = KEnv(parent: self.globalEnv, selfContext: ctx)
                 env.declare(setter.0, v)
                 _ = try self.exec(setter.1, env)
@@ -762,7 +807,7 @@ final class KInterpreter {
             case .object(let o):
                 try write(.objectField(o, name), newValue)
             case .tuple(var vals, let labels):
-                if let i = Int(name), i < vals.count { vals[i] = newValue }
+                if let i = Int(name), vals.indices.contains(i) { vals[i] = newValue }
                 else if let i = labels.firstIndex(of: name) { vals[i] = newValue }
                 else { throw fail("Tuple has no element '\(name)'") }
                 try write(base, .tuple(vals, labels))
@@ -782,12 +827,16 @@ final class KInterpreter {
     }
 
     private func runSetter(_ setter: (String, [KEStmt]), value: KV, selfLoc: KLocation, type: KType) throws {
+        try beginCall("a property setter")
+        defer { endCall() }
         let env = KEnv(parent: globalEnv, selfContext: KSelfContext(type: type, location: selfLoc))
         env.declare(setter.0, value)
         _ = try exec(setter.1, env)
     }
 
     private func runObserver(_ obs: (String, [KEStmt]), _ value: KV, selfLoc: KLocation, type: KType) throws {
+        try beginCall("a property observer")
+        defer { endCall() }
         let env = KEnv(parent: globalEnv, selfContext: KSelfContext(type: type, location: selfLoc))
         env.declare(obs.0, value)
         _ = try exec(obs.1, env)
@@ -846,6 +895,8 @@ final class KInterpreter {
         if decl.isComputed {
             return try runAccessor(decl.getter ?? [], env: KEnv(parent: globalEnv, selfContext: ctx), returns: decl.type)
         }
+        try beginCall("the '\(name)' initializer")
+        defer { endCall() }
         let value = try decl.initial.map { try eval($0, KEnv(parent: globalEnv, selfContext: ctx), decl.type) } ?? .nilValue
         let box = KBox(coerce(value, to: decl.type), type: decl.type)
         box.onChange = { [weak self] in self?.onGlobalChange?() }
@@ -858,6 +909,8 @@ final class KInterpreter {
     /// Run a getter body: a single expression returns its value; a view body
     /// with several statements collects views like a result builder.
     func runAccessor(_ body: [KEStmt], env: KEnv, returns: KETypeRef?) throws -> KV {
+        try beginCall("a computed property")
+        defer { endCall() }
         let saved = currentReturnType
         currentReturnType = returns
         defer { currentReturnType = saved }
@@ -893,12 +946,14 @@ final class KInterpreter {
 
     /// Call a user function or method with evaluated arguments.
     func invoke(_ decl: KEFuncDecl, args: [KV], labels: [String?], selfContext: KSelfContext?, parent: KEnv) throws -> KV {
-        try tick()
-        callDepth += 1
-        defer { callDepth -= 1 }
-        if callDepth > maxCallDepth {
-            throw fail("Too much recursion: \(decl.name)() kept calling itself.")
+        if decl.isAsync, let frame = asyncFrame {
+            throw KPendingCall {
+                try await frame.invoke(decl, args: args, labels: labels, selfContext: selfContext, parent: parent)
+            }
         }
+        try tick()
+        try beginCall("\(decl.name)()")
+        defer { endCall() }
         let env = KEnv(parent: parent, selfContext: selfContext)
         try bindParameters(decl.params, args: args, labels: labels, into: env, name: decl.name)
         let saved = currentReturnType
@@ -964,9 +1019,8 @@ final class KInterpreter {
             return try invoke(decl, args: args, labels: labels, selfContext: ctx, parent: env)
         case .closure(let c, let captured):
             try tick()
-            callDepth += 1
-            defer { callDepth -= 1 }
-            if callDepth > maxCallDepth { throw fail("Too much recursion in a closure.") }
+            try beginCall("a closure")
+            defer { endCall() }
             let env = KEnv(parent: captured)
             bindClosureParams(c, args, env)
             if c.body.count == 1, case .expr(let e) = c.body[0] { return try eval(e, env) }
@@ -1087,17 +1141,12 @@ final class KInterpreter {
         case .dict(let d):
             return d.map { .tuple([$0.key, $0.value], ["key", "value"]) }
         case .range(let lo, let hi, let closed):
-            guard let l = lo.asInt, let h = hi.asInt else {
-                if let l = lo.asDouble, let h = hi.asDouble {
-                    var out: [KV] = []
-                    var x = l
-                    while closed ? x <= h : x < h { out.append(.int(Int(x))); x += 1 }
-                    return out
-                }
-                throw fail("Can't loop over \(describe(v))")
-            }
-            if closed ? h < l : h < l { return [] }
-            if h - l > 1_000_000 { throw fail("That range is too large to loop over") }
+            // asInt already accepts finite, representable fractional values.
+            // Rejecting other bounds avoids a second, trapping conversion.
+            guard let l = lo.asInt, let h = hi.asInt else { throw fail("Use finite integer bounds for a loop") }
+            if h < l { return [] }
+            let (distance, overflow) = h.subtractingReportingOverflow(l)
+            guard !overflow, distance <= 1_000_000 else { throw fail("That range is too large to loop over") }
             return (closed ? Array(l...h) : Array(l..<h)).map { .int($0) }
         case .string(let s): return s.map { .string(String($0)) }
         case .nilValue: return []

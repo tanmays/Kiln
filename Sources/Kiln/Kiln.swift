@@ -55,11 +55,20 @@ public enum Kiln {
     /// No compilation step is involved — this is pure interpretation.
     @MainActor
     public static func run(_ code: String) -> KilnResult {
+        run(code, network: KilnNetworkSession())
+    }
+
+    /// Supply one session per rendered program. The host can approve each
+    /// request and cancel timers and in-flight tasks on dismissal.
+    @MainActor
+    public static func run(_ code: String, network: KilnNetworkSession) -> KilnResult {
         // The original interpreter only runs its guided dialect (GameCanvas, onTick,
         // Storage …); everything else goes to the modern engine, whose errors are
         // clearer and which never loops forever on code it can't read.
-        if engine != .legacy, let result = KilnEngine.run(code) { return result }
-        let raw = SwiftRunner.shared.run(code)
+        if engine != .legacy, let result = KilnEngine.run(code, network: network) { return result }
+        let runner = network.isReviewed ? SwiftRunner() : SwiftRunner.shared
+        let raw = runner.run(code, network: network)
+        if network.isReviewed { network.updateConsole(raw.consoleOutput) }
         return KilnResult(
             view: raw.view,
             consoleOutput: raw.consoleOutput,
@@ -103,6 +112,15 @@ public enum Kiln {
     public static func validate(_ code: String, ticks: Int = 8, fuel: Int = 2_000_000) -> KilnValidation {
         if engine != .legacy, let v = KilnEngine.validate(code, ticks: ticks, fuel: fuel) { return v }
         return SwiftRunner.shared.probe(code, ticks: ticks, fuel: fuel)
+    }
+
+    /// Probe an app with no host state, network or persistent writes. A nil
+    /// result means the requested dialect has no isolated probe. Never fall
+    /// back to the shared runner when validating saved user programs.
+    @MainActor
+    public static func validateIsolated(_ code: String, ticks: Int = 1, fuel: Int = 140_000) -> KilnValidation? {
+        guard engine != .legacy else { return nil }
+        return KilnEngine.validate(code, ticks: ticks, fuel: fuel)
     }
 
     /// The Swift a chat reply contains, ready to run: every ```swift block in

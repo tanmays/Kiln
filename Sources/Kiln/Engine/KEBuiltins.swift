@@ -421,11 +421,17 @@ enum KBuiltins {
     static func callGlobalValues(_ name: String, _ args: [KV], _ labels: [String?], _ interp: KInterpreter, _ line: Int) throws -> KV {
         func arg(_ l: String) -> KV? { labels.firstIndex(of: l).map { args[$0] } }
         let first = args.first
+        if args.count < 2, ["pow", "atan2", "hypot", "fmod", "zip"].contains(name) {
+            throw interp.fail("'\(name)' needs two arguments", line)
+        }
         switch name {
         case "print", "debugPrint", "NSLog":
             let sep = arg("separator")?.asString ?? " "
             let items = zip(args, labels).filter { $0.1 == nil }.map { interp.describe($0.0) }
-            interp.console += items.joined(separator: sep) + (arg("terminator")?.asString ?? "\n")
+            let room = 65_536 - interp.console.utf8.count
+            guard room > 0 else { return .void }
+            let text = items.joined(separator: sep) + (arg("terminator")?.asString ?? "\n")
+            interp.console += KilnNetworkSession.truncate(text, to: room)
             return .void
         case "min", "max":
             var vals = zip(args, labels).filter { $0.1 == nil }.map(\.0)
@@ -437,7 +443,10 @@ enum KBuiltins {
             if vals.contains(where: { if case .double = $0 { return true }; return false }), let d = best.asDouble { return .double(d) }
             return best
         case "abs":
-            if case .int(let i)? = first { return .int(abs(i)) }
+            if case .int(let i)? = first {
+                guard i != Int.min else { throw interp.fail("Absolute value is outside the integer range", line) }
+                return .int(abs(i))
+            }
             return .double(abs(first?.asDouble ?? 0))
         case "sqrt", "floor", "ceil", "round", "sin", "cos", "tan", "exp", "log", "log2", "log10", "atan", "asin", "acos", "trunc", "cbrt":
             let x = first?.asDouble ?? 0
@@ -453,15 +462,37 @@ enum KBuiltins {
             let a = try interp.sequence(args[0]), b = try interp.sequence(args[1])
             return .array(zip(a, b).map { .tuple([$0, $1], [nil, nil]) })
         case "stride":
-            guard let from = arg("from"), let by = arg("by") else { throw interp.fail("stride needs from:, to:/through:, by:", line) }
-            let through = arg("through"), to = arg("to")
-            if case .int(let f) = from, case .int(let s) = by, let end = (through ?? to)?.asInt {
-                if through != nil { return .array(Array(stride(from: f, through: end, by: s)).map { .int($0) }) }
-                return .array(Array(stride(from: f, to: end, by: s)).map { .int($0) })
+            let inclusive = arg("through") != nil
+            guard let from = arg("from"), let by = arg("by"), let end = arg("through") ?? arg("to") else {
+                throw interp.fail("stride needs from:, to:/through:, by:", line)
             }
-            let f = from.asDouble ?? 0, s = by.asDouble ?? 1, e = (through ?? to)?.asDouble ?? 0
-            if through != nil { return .array(Array(stride(from: f, through: e, by: s)).map { .double($0) }) }
-            return .array(Array(stride(from: f, to: e, by: s)).map { .double($0) })
+            var items: [KV] = []
+            let limit = 1_000_000
+            if case .int(var i) = from, case .int(let step) = by, case .int(let last) = end {
+                guard step != 0 else { throw interp.fail("stride needs a nonzero step", line) }
+                while (step > 0 ? i < last : i > last) || (inclusive && i == last) {
+                    guard items.count < limit else { throw interp.fail("That stride is too large", line) }
+                    items.append(.int(i))
+                    let (next, overflow) = i.addingReportingOverflow(step)
+                    if overflow { break } // An Int endpoint can never follow the overflow.
+                    i = next
+                }
+            } else {
+                guard let start = from.asDouble, let step = by.asDouble, let last = end.asDouble,
+                      start.isFinite, last.isFinite, step.isFinite, step != 0 else {
+                    throw interp.fail("stride needs finite numbers and a nonzero step", line)
+                }
+                var value = start
+                while (step > 0 ? value < last : value > last) || (inclusive && value == last) {
+                    guard items.count < limit else { throw interp.fail("That stride is too large", line) }
+                    items.append(.double(value))
+                    if value == last { break }
+                    let next = start.addingProduct(Double(items.count), step)
+                    guard next != value else { throw interp.fail("That stride is too small to advance", line) }
+                    value = next
+                }
+            }
+            return .array(items)
         case "withAnimation":
             guard case .function(let body)? = args.last else { return .void }
             var anim: Animation? = .default
@@ -490,12 +521,11 @@ enum KBuiltins {
             }
             return .void
         case "repeatElement":
-            return .array(Array(repeating: args[0], count: arg("count")?.asInt ?? 0))
+            guard let first, args.count >= 2 else { throw interp.fail("repeatElement needs a value and a count", line) }
+            return .array(Array(repeating: first, count: try repetitionCount(arg("count"), interp, line)))
         case "Task":
             if case .function(let f)? = args.last {
-                DispatchQueue.main.async {
-                    do { _ = try interp.entry { try interp.call(f, [], []) } } catch { interp.report(error) }
-                }
+                interp.network.launch { await interp.performAsync(f) }
             }
             return .native(.object("Task", KRef(NSObject())))
         default:
@@ -503,16 +533,26 @@ enum KBuiltins {
         }
     }
 
+    // Match the interpreter’s limit for materializing a range. Check before
+    // creating a native collection, including when the count came from a field.
+    private static func repetitionCount(_ value: KV?, _ interp: KInterpreter, _ line: Int, width: Int = 1) throws -> Int {
+        guard let n = value?.asInt, n >= 0, n <= 1_000_000 / max(1, width) else {
+            throw interp.fail("Use a nonnegative count and keep the repeated result within one million elements or bytes", line)
+        }
+        return n
+    }
+
     // MARK: - Constructors of built-in types
 
     static func construct(_ name: String, _ args: [KV], _ labels: [String?], _ interp: KInterpreter, _ line: Int) throws -> KV {
         func arg(_ l: String) -> KV? { labels.firstIndex(of: l).map { args[$0] } }
         let first = args.first
+        if let gesture = KGesture(name, args, labels) { return gesture.value }
         switch name {
         case "Int", "Int64", "Int32", "UInt", "Int16", "Int8":
             switch first {
             case .int(let i)?: return .int(i)
-            case .double(let d)?: return d.isFinite ? .int(Int(d)) : .nilValue
+            case .double?: return first?.asInt.map(KV.int) ?? .nilValue
             case .string(let s)?: return Int(s.trimmingCharacters(in: .whitespaces)).map { .int($0) } ?? .nilValue
             case .bool(let b)?: return .int(b ? 1 : 0)
             default: return .int(0)
@@ -529,10 +569,12 @@ enum KBuiltins {
             return .bool(first.map { interp.truthy($0) } ?? false)
         case "String", "Substring", "Character":
             if let f = arg("format")?.asString {
-                return .string(format(f, Array(args.dropFirst()), interp))
+                return .string(try format(f, Array(args.dropFirst()), interp, line))
             }
             if let r = arg("repeating") {
-                return .string(String(repeating: interp.describe(r), count: arg("count")?.asInt ?? 0))
+                let text = interp.describe(r)
+                let n = try repetitionCount(arg("count"), interp, line, width: text.utf8.count)
+                return .string(String(repeating: text, count: n))
             }
             if let d = arg("describing") { return .string(interp.describe(d)) }
             if let d = arg("data") { return dataValue(d).flatMap { String(data: $0, encoding: .utf8) }.map { .string($0) } ?? .nilValue }
@@ -555,7 +597,7 @@ enum KBuiltins {
             if let f = first { return .set(Set(try interp.sequence(f))) }
             return .set([])
         case "Array", "ContiguousArray", "ArraySlice":
-            if let r = arg("repeating") { return .array(Array(repeating: r, count: arg("count")?.asInt ?? 0)) }
+            if let r = arg("repeating") { return .array(Array(repeating: r, count: try repetitionCount(arg("count"), interp, line))) }
             if let f = first { return .array(try interp.sequence(f)) }
             return .array([])
         case "Dictionary":
@@ -626,7 +668,10 @@ enum KBuiltins {
         case "Calendar":
             return .native(.object("Calendar", KRef(Calendar.current as NSCalendar)))
         case "IndexSet":
-            if let i = first?.asInt { return .native(.indexSet(IndexSet(integer: i))) }
+            if let i = first?.asInt {
+                guard i >= 0, i < Int.max else { throw interp.fail("Invalid index in IndexSet", line) }
+                return .native(.indexSet(IndexSet(integer: i)))
+            }
             return .native(.indexSet(IndexSet()))
         case "UIImpactFeedbackGenerator", "UINotificationFeedbackGenerator", "UISelectionFeedbackGenerator":
             return .native(.object("Haptics", KRef(NSObject())))
@@ -691,7 +736,8 @@ enum KBuiltins {
         switch t.core {
         case .array:
             if let r = labels.firstIndex(of: "repeating") {
-                return .array(Array(repeating: args[r], count: labels.firstIndex(of: "count").flatMap { args[$0].asInt } ?? 0))
+                let count = labels.firstIndex(of: "count").map { args[$0] }
+                return .array(Array(repeating: args[r], count: try repetitionCount(count, interp, line)))
             }
             if let f = args.first { return .array(try interp.sequence(f)) }
             return .array([])
@@ -739,6 +785,8 @@ enum KBuiltins {
             if name == "distantFuture" { return .native(.date(.distantFuture)) }
         case "Animation":
             if let a = animation(name, [], []) { return .native(.animation(KRef(a))) }
+        case "Task":
+            if name == "isCancelled" { return .bool(Task.isCancelled || interp.network.stopped) }
         case "UserDefaults":
             if name == "standard" { return .native(.object("UserDefaults", KRef(UserDefaults.standard))) }
         case "URLSession":
@@ -781,6 +829,39 @@ enum KBuiltins {
         let labels = argExprs.map(\.label)
         func arg(_ l: String) -> KV? { labels.firstIndex(of: l).map { args[$0] } }
         switch (typeName, name) {
+        case ("AI", "ask"), ("Haplo", "ask"), ("Haplo", "lookup"):
+            guard interp.asyncFrame != nil else {
+                throw interp.fail("Call \(typeName).\(name) with try await inside a Task.", line)
+            }
+            guard (1...2).contains(args.count), case .string(let text) = args[0] else {
+                throw interp.fail("Provide a string instruction or lookup source.", line)
+            }
+            let operation: KilnNetworkSession.ToolCall
+            if name == "ask" {
+                if args.count == 2 {
+                    guard case .string(let context)? = arg("context") else {
+                        throw interp.fail("Use AI.ask(instruction, context: text).", line)
+                    }
+                    operation = .ask(instruction: text, context: context)
+                } else {
+                    operation = .ask(instruction: text, context: "")
+                }
+            } else {
+                guard args.count == 2, case .string(let query)? = arg("query") else {
+                    throw interp.fail("Use Haplo.lookup(provider, query: text).", line)
+                }
+                operation = .lookup(provider: text, query: query)
+            }
+            let session = interp.network
+            throw KPendingCall {
+                do {
+                    return .string(try await session.perform(operation))
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw KEThrown(value: errorValue(error.localizedDescription))
+                }
+            }
         case ("Int", "random"), ("Double", "random"), ("CGFloat", "random"), ("Float", "random"):
             guard case .range(let lo, let hi, let closed)? = arg("in") ?? args.first else { return .int(0) }
             if typeName == "Int", let l = lo.asInt, let h = hi.asInt {
@@ -788,6 +869,9 @@ enum KBuiltins {
                 return .int(closed ? Int.random(in: l...h, using: &interp.rng) : Int.random(in: l..<h, using: &interp.rng))
             }
             let l = lo.asDouble ?? 0, h = hi.asDouble ?? 1
+            guard l.isFinite, h.isFinite, (h - l).isFinite, closed ? l <= h : l < h else {
+                throw interp.fail("Random numbers require a finite non-empty range", line)
+            }
             return .double(closed ? Double.random(in: l...h, using: &interp.rng) : Double.random(in: l..<h, using: &interp.rng))
         case ("Bool", "random"):
             return .bool(Bool.random(using: &interp.rng))
@@ -799,11 +883,17 @@ enum KBuiltins {
             let box = KTimerBox()
             if case .function(let block)? = args.last {
                 let timerValue = KV.native(.timer(KRef(box)))
-                box.timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: repeats) { _ in
-                    MainActor.assumeIsolated {
-                        do { _ = try interp.entry { try interp.call(block, [timerValue], [nil]) } } catch { interp.report(error) }
-                    }
+                let fire: @MainActor @Sendable () -> Void = { [weak interp] in
+                    guard let interp, !interp.network.stopped else { box.invalidate(); return }
+                    interp.perform(block, [timerValue])
+                    if !repeats { box.invalidate() }
                 }
+                let safeInterval = interval.isFinite ? max(1.0 / 120, interval) : 1.0
+                let timer = Timer.scheduledTimer(withTimeInterval: safeInterval, repeats: repeats) { _ in
+                    MainActor.assumeIsolated { fire() }
+                }
+                box.timer = timer
+                interp.network.keep(timer)
             }
             return .native(.timer(KRef(box)))
         case ("Font", _):
@@ -813,8 +903,33 @@ enum KBuiltins {
         case ("Color", _), ("UIColor", _):
             if name == "init" { return try color(argExprs, env, interp, line) }
         case ("Task", "sleep"):
-            interp.warn("Task.sleep runs without waiting in Kiln.")
-            return .void
+            guard interp.asyncFrame != nil else {
+                throw interp.fail("Use Task.sleep inside a task with try await.", line)
+            }
+            let seconds: Double
+            if let nanos = arg("nanoseconds")?.asDouble {
+                seconds = nanos / 1e9
+            } else if case .native(.implicit(let unit, let values))? = arg("for"),
+                      let amount = values.first?.asDouble,
+                      let factor = ["seconds": 1.0, "milliseconds": 1e3, "microseconds": 1e6, "nanoseconds": 1e9][unit] {
+                seconds = amount / factor
+            } else {
+                throw interp.fail("Task.sleep needs a duration.", line)
+            }
+            guard seconds.isFinite, (0...86_400).contains(seconds) else {
+                throw interp.fail("The delay must be between zero and one day.", line)
+            }
+            let session = interp.network
+            throw KPendingCall {
+                try await session.pause(seconds: seconds)
+                return .void
+            }
+        case ("Task", "yield"):
+            if interp.asyncFrame == nil { return .void }
+            throw KPendingCall {
+                await Task.yield()
+                return .void
+            }
         case ("Task", "detached"):
             return try callGlobalValues("Task", args, labels, interp, line)
         case ("AnyTransition", _):
@@ -1102,6 +1217,27 @@ enum KBuiltins {
             }
         }
 
+        // Return an interpreter diagnostic while the user can still edit the draft.
+        // Native methods below require an argument or a nonnegative length.
+        if args.isEmpty {
+            switch name {
+            case "contains", "isMultiple", "advanced", "distance", "quotientAndRemainder",
+                 "hasPrefix", "hasSuffix", "localizedCaseInsensitiveContains", "localizedStandardContains",
+                 "lowercasedContains", "removeValue", "merge", "insert", "remove", "formUnion",
+                 "formIntersection", "subtract", "union", "intersection", "subtracting",
+                 "symmetricDifference", "isSubset", "isSuperset", "isDisjoint", "elementsEqual", "starts":
+                throw interp.fail("'\(name)' needs an argument", line)
+            default: break
+            }
+        }
+        switch name {
+        case "prefix", "suffix", "dropFirst", "dropLast", "removeFirst", "removeLast":
+            if let count = args.first?.asInt, count < 0 { throw interp.fail("'\(name)' needs a nonnegative count", line) }
+        case "swapAt", "updateValue", "reduce":
+            if args.count < 2 { throw interp.fail("'\(name)' needs two arguments", line) }
+        default: break
+        }
+
         // Optional.map / flatMap on a present value (Kiln keeps optionals
         // unwrapped): `year.map(String.init)`, `date.map { $0.formatted() }`.
         if name == "map" || name == "flatMap", args.count == 1 {
@@ -1125,7 +1261,7 @@ enum KBuiltins {
                 return (.void, .array(a))
             case "remove":
                 if let offs = arg("atOffsets"), case .native(.indexSet(let set)) = offs {
-                    for i in set.sorted(by: >) where i < a.count { a.remove(at: i) }
+                    for i in set.sorted(by: >) where a.indices.contains(i) { a.remove(at: i) }
                     return (.void, .array(a))
                 }
                 guard let i = (arg("at") ?? args.first)?.asInt, i >= 0, i < a.count else { throw interp.fail("Index out of range in remove(at:)", line) }
@@ -1146,16 +1282,25 @@ enum KBuiltins {
                 return (.void, .array(a))
             case "removeSubrange":
                 if case .range(let lo, let hi, let closed)? = args.first, let l = lo.asInt, let h = hi.asInt {
-                    a.removeSubrange(l..<min(closed ? h + 1 : h, a.count))
+                    guard l >= 0, h >= l, h <= a.count, !closed || h < a.count else {
+                        throw interp.fail("Index out of range in removeSubrange", line)
+                    }
+                    a.removeSubrange(l..<(closed ? h + 1 : h))
                 }
                 return (.void, .array(a))
             case "move":
                 if case .native(.indexSet(let from))? = arg("fromOffsets"), let to = arg("toOffset")?.asInt {
+                    guard to >= 0, to <= a.count, from.allSatisfy(a.indices.contains) else {
+                        throw interp.fail("Index out of range in move", line)
+                    }
                     a.move(fromOffsets: from, toOffset: to)
                 }
                 return (.void, .array(a))
             case "swapAt":
-                if let i = args[0].asInt, let j = args[1].asInt, i < a.count, j < a.count { a.swapAt(i, j) }
+                guard let i = args[0].asInt, let j = args[1].asInt, a.indices.contains(i), a.indices.contains(j) else {
+                    throw interp.fail("Index out of range in swapAt", line)
+                }
+                a.swapAt(i, j)
                 return (.void, .array(a))
             case "sort":
                 a = try sortValues(a, args, labels, interp, line)
@@ -1268,6 +1413,7 @@ enum KBuiltins {
             case "split":
                 let sep = arg("separator")?.asString ?? args.first?.asString ?? " "
                 let maxSplits = arg("maxSplits")?.asInt ?? Int.max
+                guard maxSplits >= 0 else { throw interp.fail("Use a nonnegative maxSplits", line) }
                 let omit = arg("omittingEmptySubsequences").map { interp.truthy($0) } ?? true
                 if let ch = sep.first, sep.count == 1 {
                     return (.array(s.split(separator: ch, maxSplits: maxSplits, omittingEmptySubsequences: omit).map { .string(String($0)) }), nil)
@@ -1303,13 +1449,31 @@ enum KBuiltins {
             case "padding":
                 let len = arg("toLength")?.asInt ?? s.count
                 let pad = arg("withPad")?.asString ?? " "
+                guard (0...1_000_000).contains(len), !pad.isEmpty else {
+                    throw interp.fail("Use a nonempty padding string and a length between 0 and 1000000", line)
+                }
                 return (.string(s.padding(toLength: len, withPad: pad, startingAt: 0)), nil)
             case "isEmpty": return (.bool(s.isEmpty), nil)
             case "starts": return (.bool(s.hasPrefix(arg("with")?.asString ?? "")), nil)
             case "lowercasedFirst": break
-            case "index", "firstIndex":
-                if let c = args.first?.asString, let r = s.firstIndex(of: Character(c)) { return (.int(s.distance(from: s.startIndex, to: r)), nil) }
-                return (.nilValue, nil)
+            case "index", "firstIndex", "lastIndex":
+                if let offset = arg("offsetBy")?.asInt, name == "index", let start = args.first?.asInt {
+                    let (position, overflow) = start.addingReportingOverflow(offset)
+                    guard !overflow, position >= 0, position <= s.count else {
+                        throw interp.fail("String index is out of range", line)
+                    }
+                    return (.int(position), nil)
+                }
+                if let value = args.first?.asString {
+                    guard let character = value.first, value.count == 1 else {
+                        throw interp.fail("String.\(name)(of:) needs one character. Use range(of:) to find a word.", line)
+                    }
+                    let index = name == "lastIndex" ? s.lastIndex(of: character) : s.firstIndex(of: character)
+                    return (index.map { .int(s.distance(from: s.startIndex, to: $0)) } ?? .nilValue, nil)
+                }
+                // Predicates operate on whole graphemes, like Array.firstIndex(where:).
+                if name == "index" { throw interp.fail("String.index needs a position and an offset", line) }
+                break
             case "range":
                 if let sub = arg("of")?.asString, let r = s.range(of: sub, options: .caseInsensitive) {
                     return (.range(.int(s.distance(from: s.startIndex, to: r.lowerBound)), .int(s.distance(from: s.startIndex, to: r.upperBound)), closed: false), nil)
@@ -1326,10 +1490,18 @@ enum KBuiltins {
             switch name {
             case "isMultiple": return (.bool(i.isMultiple(of: (arg("of") ?? args[0]).asInt ?? 1)), nil)
             case "formatted": return (.string(formatted(base, args.first ?? .nilValue, interp)), nil)
-            case "advanced": return (.int(i + ((arg("by") ?? args[0]).asInt ?? 0)), nil)
-            case "distance": return (.int(((arg("to") ?? args[0]).asInt ?? 0) - i), nil)
+            case "advanced":
+                let (value, overflow) = i.addingReportingOverflow((arg("by") ?? args[0]).asInt ?? 0)
+                guard !overflow else { throw interp.fail("Integer overflow in advanced(by:)", line) }
+                return (.int(value), nil)
+            case "distance":
+                let (value, overflow) = ((arg("to") ?? args[0]).asInt ?? 0).subtractingReportingOverflow(i)
+                guard !overflow else { throw interp.fail("Integer overflow in distance(to:)", line) }
+                return (.int(value), nil)
             case "quotientAndRemainder":
                 let d = (arg("dividingBy") ?? args[0]).asInt ?? 1
+                guard d != 0 else { throw interp.fail("Cannot divide by zero", line) }
+                guard i != Int.min || d != -1 else { throw interp.fail("Integer division overflow", line) }
                 let (q, r) = i.quotientAndRemainder(dividingBy: d)
                 return (.tuple([.int(q), .int(r)], ["quotient", "remainder"]), nil)
             case "clamped":
@@ -1493,7 +1665,12 @@ enum KBuiltins {
         case "dropLast": return .array(Array(a.dropLast(args.first?.asInt ?? 1)))
         case "joined":
             let sep = arg("separator")?.asString ?? ""
-            if a.allSatisfy({ if case .array = $0 { return true }; return false }) { return .array(a.flatMap { $0.asArray ?? [] }) }
+            // Empty collections satisfy allSatisfy vacuously. A string
+            // separator must produce an empty string for the last deletion,
+            // otherwise the string-backed AppStorage write gets refused.
+            if !a.isEmpty, a.allSatisfy({ if case .array = $0 { return true }; return false }) {
+                return .array(a.flatMap { $0.asArray ?? [] })
+            }
             return .string(a.map { interp.describe($0) }.joined(separator: sep))
         case "split":
             return .array([.array(a)])
@@ -1535,7 +1712,7 @@ enum KBuiltins {
         case "remainder":
             return .double(d.remainder(dividingBy: args.first?.asDouble ?? 1))
         case "formatted":
-            return .string(formatted(isInt ? .int(Int(d)) : .double(d), args.first ?? .nilValue, interp))
+            return .string(formatted(.double(d), args.first ?? .nilValue, interp))
         case "isMultiple":
             return .bool(fmod(d, args.first?.asDouble ?? 1) == 0)
         case "clamped":
@@ -1597,8 +1774,16 @@ enum KBuiltins {
             switch name {
             case "precision":
                 if case .native(.implicit(let p, let pa))? = args.first, p == "fractionLength" {
-                    if let n = pa.first?.asInt { f.fraction = n...n }
-                    else if case .range(let lo, let hi, _)? = pa.first { f.fraction = (lo.asInt ?? 0)...(hi.asInt ?? 2) }
+                    if let n = pa.first?.asInt {
+                        guard (0...100).contains(n) else { throw interp.fail("Use 0 to 100 fraction digits", line) }
+                        f.fraction = n...n
+                    } else if case .range(let lo, let hi, _)? = pa.first {
+                        let low = lo.asInt ?? 0, high = hi.asInt ?? 2
+                        guard low >= 0, low <= high, high <= 100 else {
+                            throw interp.fail("Use an ascending range within 0 to 100 fraction digits", line)
+                        }
+                        f.fraction = low...high
+                    }
                 }
                 return .native(.format(f))
             case "grouping":
@@ -1609,6 +1794,10 @@ enum KBuiltins {
                 return .native(.format(f))
             }
         case .object(let kind, let ref):
+            if kind == "Gesture", let source = ref.value as? KGestureValue,
+               case .function(let callback)? = args.last, let value = source.gesture.adding(callback, for: name) {
+                return value
+            }
             if let v = try networkMethod(kind, ref, name, args, labels, interp, line) { return v }
             switch (kind, name) {
             case ("DispatchQueue", "asyncAfter"):
@@ -1616,19 +1805,23 @@ enum KBuiltins {
                 if case .native(.date(let when))? = arg("deadline") ?? args.first { delay = max(0, when.timeIntervalSinceNow) }
                 else if let s = (arg("deadline") ?? args.first)?.asDouble { delay = s }
                 if case .function(let f)? = args.last {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                        MainActor.assumeIsolated {
-                            do { _ = try interp.entry { try interp.call(f, [], []) } } catch { interp.report(error) }
-                        }
+                    guard delay.isFinite else { return .void }
+                    let seconds = min(86_400, max(0, delay))
+                    interp.network.launch {
+                        do {
+                            try await Task.sleep(for: .seconds(seconds))
+                            guard !interp.network.stopped, !Task.isCancelled else { return }
+                            _ = try interp.entry { try interp.call(f, [], []) }
+                        } catch is CancellationError {
+                            return
+                        } catch { interp.report(error) }
                     }
                 }
                 return .void
             case ("DispatchQueue", "async"), ("DispatchQueue", "sync"):
                 if case .function(let f)? = args.last {
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            do { _ = try interp.entry { try interp.call(f, [], []) } } catch { interp.report(error) }
-                        }
+                    interp.network.launch {
+                        do { _ = try interp.entry { try interp.call(f, [], []) } } catch { interp.report(error) }
                     }
                 }
                 return .void
@@ -1636,21 +1829,21 @@ enum KBuiltins {
                 let key = arg("forKey")?.asString ?? ""
                 let v = args.first ?? .nilValue
                 switch v {
-                case .int(let i): UserDefaults.standard.set(i, forKey: "kiln." + key)
-                case .double(let d): UserDefaults.standard.set(d, forKey: "kiln." + key)
-                case .string(let s): UserDefaults.standard.set(s, forKey: "kiln." + key)
-                case .bool(let b): UserDefaults.standard.set(b, forKey: "kiln." + key)
-                default: UserDefaults.standard.set(interp.describe(v), forKey: "kiln." + key)
+                case .int(let i): interp.network.setPreference(i, forKey: "kiln." + key)
+                case .double(let d): interp.network.setPreference(d, forKey: "kiln." + key)
+                case .string(let s): interp.network.setPreference(s, forKey: "kiln." + key)
+                case .bool(let b): interp.network.setPreference(b, forKey: "kiln." + key)
+                default: interp.network.setPreference(interp.describe(v), forKey: "kiln." + key)
                 }
                 return .void
-            case ("UserDefaults", "integer"): return .int(UserDefaults.standard.integer(forKey: "kiln." + (arg("forKey")?.asString ?? "")))
-            case ("UserDefaults", "double"): return .double(UserDefaults.standard.double(forKey: "kiln." + (arg("forKey")?.asString ?? "")))
-            case ("UserDefaults", "bool"): return .bool(UserDefaults.standard.bool(forKey: "kiln." + (arg("forKey")?.asString ?? "")))
-            case ("UserDefaults", "string"): return UserDefaults.standard.string(forKey: "kiln." + (arg("forKey")?.asString ?? "")).map { .string($0) } ?? .nilValue
+            case ("UserDefaults", "integer"): return .int((interp.network.preference("kiln." + (arg("forKey")?.asString ?? "")) as? Int) ?? 0)
+            case ("UserDefaults", "double"): return .double((interp.network.preference("kiln." + (arg("forKey")?.asString ?? "")) as? Double) ?? 0)
+            case ("UserDefaults", "bool"): return .bool((interp.network.preference("kiln." + (arg("forKey")?.asString ?? "")) as? Bool) ?? false)
+            case ("UserDefaults", "string"): return (interp.network.preference("kiln." + (arg("forKey")?.asString ?? "")) as? String).map { .string($0) } ?? .nilValue
             case ("UserDefaults", "object"), ("UserDefaults", "data"), ("UserDefaults", "array"), ("UserDefaults", "stringArray"), ("UserDefaults", "dictionary"):
                 return .nilValue
             case ("UserDefaults", "removeObject"):
-                UserDefaults.standard.removeObject(forKey: "kiln." + (arg("forKey")?.asString ?? "")); return .void
+                interp.network.setPreference(nil, forKey: "kiln." + (arg("forKey")?.asString ?? "")); return .void
             case ("Calendar", _):
                 return try calendarMethod(name, args, labels, interp, line)
             case ("DateFormatter", "string"):
@@ -1675,7 +1868,11 @@ enum KBuiltins {
             }
         case .indexSet(let s):
             if name == "contains" { return .bool(s.contains(args.first?.asInt ?? -1)) }
-            if name == "map" { let f = try applier(args[0], interp, line); return .array(try s.map { try f(.int($0)) }) }
+            if name == "map" {
+                guard let transform = args.first else { throw interp.fail("map needs a closure", line) }
+                let f = try applier(transform, interp, line)
+                return .array(try s.map { try f(.int($0)) })
+            }
         case .angle(let d):
             if name == "degrees" { return .double(d) }
         case .rect(let x, let y, let w, let h):
@@ -1785,32 +1982,62 @@ enum KBuiltins {
 
     // MARK: - Formatting
 
-    /// `String(format:)` with Swift's argument types.
-    static func format(_ fmt: String, _ args: [KV], _ interp: KInterpreter) -> String {
-        var cargs: [CVarArg] = []
-        var specs: [Character] = []
-        var i = fmt.startIndex
-        while i < fmt.endIndex {
-            if fmt[i] == "%" {
-                var j = fmt.index(after: i)
-                while j < fmt.endIndex, !"dDiuUxXoOfFeEgGcsS@%".contains(fmt[j]) { j = fmt.index(after: j) }
-                if j < fmt.endIndex, fmt[j] != "%" { specs.append(fmt[j]) }
-                i = j < fmt.endIndex ? fmt.index(after: j) : j
-            } else { i = fmt.index(after: i) }
-        }
-        for (k, a) in args.enumerated() {
-            let spec: Character = k < specs.count ? specs[k] : "@"
-            switch spec {
-            case "d", "D", "i", "u", "U", "x", "X", "o", "O", "c":
-                cargs.append(a.asInt ?? Int(a.asDouble ?? 0))
-            case "f", "F", "e", "E", "g", "G":
-                cargs.append(a.asDouble ?? 0)
-            default:
-                cargs.append(interp.describe(a))
+    /// Interpret one conversion at a time. Each native formatter sees one
+    /// known type and one argument, even for incomplete generated drafts.
+    static func format(_ fmt: String, _ args: [KV], _ interp: KInterpreter, _ line: Int = 0) throws -> String {
+        var result = ""
+        var rest = fmt[...]
+        var values = args[...]
+        func digits(limit: Int) throws -> String {
+            let digits = rest.prefix { $0.isASCII && $0.isNumber }
+            guard digits.isEmpty || (digits.count <= 4 && (Int(digits) ?? Int.max) <= limit) else {
+                throw interp.fail("Format width or precision is too large", line)
             }
+            rest = rest.dropFirst(digits.count)
+            return String(digits)
         }
-        let normalized = fmt.replacingOccurrences(of: "%s", with: "%@").replacingOccurrences(of: "%S", with: "%@")
-        return String(format: normalized, arguments: cargs)
+        while let mark = rest.firstIndex(of: "%") {
+            result += rest[..<mark]
+            rest = rest[rest.index(after: mark)...]
+            if rest.first == "%" { result += "%"; rest.removeFirst(); continue }
+            let flags = rest.prefix { "-+0 #".contains($0) }
+            guard flags.count <= 5 else { throw interp.fail("Invalid format flags", line) }
+            rest = rest.dropFirst(flags.count)
+            var spec = "%" + String(flags)
+            spec += try digits(limit: 512)
+            if rest.first == "." {
+                rest.removeFirst()
+                let precision = try digits(limit: 100)
+                spec += "." + (precision.isEmpty ? "0" : precision)
+            }
+            // Swift integers are 64 bits on supported devices. Normalize
+            // common C length modifiers instead of passing them through.
+            if rest.hasPrefix("ll") || rest.hasPrefix("hh") { rest = rest.dropFirst(2) }
+            else if let c = rest.first, "lhztj".contains(c) { rest.removeFirst() }
+            guard let type = rest.popFirst(), let value = values.popFirst() else {
+                throw interp.fail("Incomplete format or missing value", line)
+            }
+            switch type {
+            case "d", "i", "D", "u", "U", "x", "X", "o", "O", "c":
+                guard let integer = value.asInt else { throw interp.fail("Expected an integer in String(format:)", line) }
+                if type == "c" { result += String(format: spec + "c", Int32(truncatingIfNeeded: integer)) }
+                else if "diD".contains(type) { result += String(format: spec + "lld", Int64(integer)) }
+                else {
+                    let suffix = type == "U" ? "u" : type == "O" ? "o" : String(type)
+                    result += String(format: spec + "ll" + suffix, UInt64(bitPattern: Int64(integer)))
+                }
+            case "f", "F", "e", "E", "g", "G":
+                guard let number = value.asDouble else { throw interp.fail("Expected a number in String(format:)", line) }
+                result += String(format: spec + String(type), number)
+            case "@", "s", "S":
+                result += String(format: spec + "@", interp.describe(value))
+            default:
+                throw interp.fail("Unsupported conversion in String(format:)", line)
+            }
+            guard result.utf8.count <= 1_000_000 else { throw interp.fail("Formatted string is too large", line) }
+        }
+        result += rest
+        return result
     }
 
     /// `value.formatted(style)` / `Text(value, format:)` / `"\(value, format:)"`.
@@ -1848,7 +2075,8 @@ enum KBuiltins {
             if case .native(.implicit(let n, let a)) = style, let resolved = implicit(n, a, expectedType: nil), case .native(.format) = resolved {
                 return formatted(v, resolved, interp)
             }
-            return isInt ? Int(x).formatted() : x.formatted()
+            if case .int(let exact) = v { return exact.formatted() }
+            return x.formatted()
         }
         switch f.kind {
         case .currency(let code):
@@ -1860,7 +2088,9 @@ enum KBuiltins {
             if let r = f.fraction { s = s.precision(.fractionLength(r)) }
             return (isInt ? x / 100 : x).formatted(s)
         default:
-            if isInt && f.fraction == nil { return Int(x).formatted(.number.grouping(f.grouping ? .automatic : .never)) }
+            if case .int(let exact) = v, f.fraction == nil {
+                return exact.formatted(.number.grouping(f.grouping ? .automatic : .never))
+            }
             var s = FloatingPointFormatStyle<Double>.number.grouping(f.grouping ? .automatic : .never)
             if let r = f.fraction { s = s.precision(.fractionLength(r)) }
             return x.formatted(s)

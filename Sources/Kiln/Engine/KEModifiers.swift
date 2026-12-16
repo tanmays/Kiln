@@ -169,7 +169,10 @@ enum KModifiers {
             let run = r.action(m.args.last)
             return AnyView(view.onTapGesture(count: arg("count")?.asInt ?? 1, perform: run))
         case "onLongPressGesture":
-            return AnyView(view.onLongPressGesture(perform: r.action(m.args.last)))
+            let duration = arg("minimumDuration")?.asDouble ?? 0.5
+            let distance = arg("maximumDistance")?.asDouble ?? 10
+            return AnyView(view.onLongPressGesture(minimumDuration: duration.isFinite ? min(60, max(0.05, duration)) : 0.5,
+                maximumDistance: distance.isFinite ? min(4096, max(0, distance)) : 10, perform: r.action(m.args.last)))
         case "disabled": return AnyView(view.disabled(first.map { interp.truthy($0) } ?? true))
         case "hidden": return AnyView(view.hidden())
         case "allowsHitTesting": return AnyView(view.allowsHitTesting(first.map { interp.truthy($0) } ?? true))
@@ -179,9 +182,9 @@ enum KModifiers {
         case "onDisappear":
             return AnyView(view.onDisappear(perform: r.action(arg("perform") ?? m.args.last)))
         case "task":
-            let run = r.action(m.args.last)
-            if let id = arg("id") { return AnyView(view.task(id: id) { run() }) }
-            return AnyView(view.task { run() })
+            let run = r.asyncAction(m.args.last)
+            if let id = arg("id") { return AnyView(view.task(id: id) { await run() }) }
+            return AnyView(view.task { await run() })
         case "onChange":
             let value = arg("of") ?? first ?? .void
             guard case .function(let fn)? = m.args.last else { return view }
@@ -193,13 +196,15 @@ enum KModifiers {
         case "onReceive":
             guard case .function(let fn)? = m.args.last else { return view }
             if case .native(.publisher(let interval))? = first {
-                return AnyView(KTimerReceiver(interval: interval, action: { interp.perform(fn, [.native(.date(Date()))]) }, content: view))
+                return AnyView(KTimerReceiver(interval: interval, action: {
+                    if !interp.network.stopped { interp.perform(fn, [.native(.date(Date()))]) }
+                }, content: view))
             }
             return view
         case "onSubmit": return AnyView(view.onSubmit(r.action(m.args.last)))
         case "refreshable":
-            let run = r.action(m.args.last)
-            return AnyView(view.refreshable { run() })
+            let run = r.asyncAction(m.args.last)
+            return AnyView(view.refreshable { await run() })
         case "swipeActions":
             let content = r.renderContent(m.args.last)
             let edge: HorizontalEdge = { if case .native(.implicit("leading", _))? = arg("edge") { return .leading }; return .trailing }()
@@ -208,7 +213,9 @@ enum KModifiers {
             let content = r.renderContent(m.args.last)
             return AnyView(view.contextMenu { content })
         case "gesture", "simultaneousGesture", "highPriorityGesture":
-            return view
+            guard case .native(.object("Gesture", let reference))? = first,
+                  let box = reference.value as? KGestureValue, arg("isEnabled").map({ interp.truthy($0) }) != false else { return view }
+            return box.gesture.applying(to: view, method: m.name, interpreter: interp)
 
         // Navigation & presentation
         case "navigationTitle":

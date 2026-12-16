@@ -43,9 +43,22 @@ final class KViewStorage: ObservableObject {
                     if case .string(let segs) = arg.value, case .text(let t)? = segs.first { return t }
                     return nil
                 } ?? p.name)
+                let preferences = interp.network
                 let fallback = value.fields[p.name] ?? .nilValue
+                let declared = p.type?.name
+                let optional = p.type?.isOptional == true
                 let box = KBox(get: {
-                    guard let stored = UserDefaults.standard.object(forKey: key) else { return fallback }
+                    guard let stored = preferences.preference(key) else { return fallback }
+                    // An empty optional has no example value to infer from.
+                    // Keep its declared type after the first write and when
+                    // restoring a saved value in a fresh interpreter.
+                    switch declared {
+                    case "Int": return (stored as? Int).map(KV.int) ?? fallback
+                    case "Double": return (stored as? Double).map(KV.double) ?? fallback
+                    case "Bool": return (stored as? Bool).map(KV.bool) ?? fallback
+                    case "String": return (stored as? String).map(KV.string) ?? fallback
+                    default: break
+                    }
                     switch fallback {
                     case .int: return .int((stored as? Int) ?? 0)
                     case .double: return .double((stored as? Double) ?? 0)
@@ -54,10 +67,11 @@ final class KViewStorage: ObservableObject {
                     }
                 }, set: { [weak self] v in
                     switch v {
-                    case .int(let i): UserDefaults.standard.set(i, forKey: key)
-                    case .double(let d): UserDefaults.standard.set(d, forKey: key)
-                    case .bool(let b): UserDefaults.standard.set(b, forKey: key)
-                    case .string(let s): UserDefaults.standard.set(s, forKey: key)
+                    case .int(let i): preferences.setPreference(i, forKey: key)
+                    case .double(let d): preferences.setPreference(d, forKey: key)
+                    case .bool(let b): preferences.setPreference(b, forKey: key)
+                    case .string(let s): preferences.setPreference(s, forKey: key)
+                    case .nilValue where optional: preferences.setPreference(nil, forKey: key)
                     default: break
                     }
                     self?.objectWillChange.send()
@@ -137,7 +151,8 @@ final class KTicker: ObservableObject {
     private var timer: Timer?
     private var interval: Double = 0
 
-    func start(_ interval: Double) {
+    func start(_ requested: Double) {
+        let interval = requested.isFinite ? min(86_400, max(0.01, requested)) : 1.0
         guard timer == nil || self.interval != interval else { return }
         timer?.invalidate()
         self.interval = interval
@@ -157,11 +172,18 @@ struct KTimerReceiver: View {
     let action: () -> Void
     let content: AnyView
     @StateObject private var ticker = KTicker()
+    @SwiftUI.Environment(\.scenePhase) private var phase
 
     var body: some View {
         ticker.action = action
         return content
-            .onAppear { ticker.start(interval) }
+            .onAppear { if phase == .active { ticker.start(interval) } }
+            .onChange(of: interval) { _, value in
+                if phase == .active { ticker.start(value) }
+            }
+            .onChange(of: phase) { _, current in
+                if current == .active { ticker.start(interval) } else { ticker.stop() }
+            }
             .onDisappear { ticker.stop() }
     }
 }
@@ -219,6 +241,61 @@ extension KInterpreter {
     }
 }
 
+/// Validate the interpreted range and stride before handing them to
+/// SwiftUI. Degenerate, non-finite and overflowing steps can otherwise
+/// trap during control layout. The interaction driver uses identical math.
+@MainActor
+struct KSliderRange {
+    let range: ClosedRange<Double>
+    let step: Double?
+
+    static func bounds(_ input: KV?) -> ClosedRange<Double>? {
+        guard case .range(let lo, let hi, let closed)? = input,
+              let l = lo.asDouble, var h = hi.asDouble, l.isFinite, h.isFinite else { return nil }
+        if !closed, case .int = hi { h -= 1 }
+        guard h > l, (h - l).isFinite else { return nil }
+        return l...h
+    }
+
+    init?(_ arguments: KArgs) {
+        if let value = arguments["in"] {
+            guard let limits = Self.bounds(value) else { return nil }
+            range = limits
+        } else {
+            range = 0...1
+        }
+        if let value = arguments["step"] {
+            let width = range.upperBound - range.lowerBound
+            guard let delta = value.asDouble, delta.isFinite, delta > 0, delta <= width,
+                  width / delta <= 1_000_000, range.lowerBound + delta > range.lowerBound else { return nil }
+            step = delta
+        } else { step = nil }
+    }
+
+    func moved(to position: Double, binding: KBinding) -> KV? {
+        guard position.isFinite, range.contains(position) else { return nil }
+        let number: Double
+        if let step {
+            let n = ((position - range.lowerBound) / step).rounded()
+            number = min(range.upperBound, range.lowerBound + n * step)
+        } else {
+            number = position
+        }
+        guard number.isFinite else { return nil }
+        if case .int = binding.get() { return Int(exactly: number.rounded()).map(KV.int) }
+        return .double(number)
+    }
+
+    func binding(_ b: KBinding) -> Binding<Double> {
+        Binding(get: {
+            let value = b.get().asDouble ?? range.lowerBound
+            return value.isFinite ? min(max(range.lowerBound, value), range.upperBound) : range.lowerBound
+        }, set: { position in
+            if let value = moved(to: position, binding: b) { b.set(value) }
+        })
+    }
+}
+
 // MARK: - Renderer
 
 @MainActor
@@ -262,6 +339,11 @@ struct KRenderer {
     }
 
     func renderContent(_ f: KV?, _ args: [KV] = []) -> AnyView { renderList(content(f, args)) }
+
+    func asyncAction(_ f: KV?) -> @MainActor @Sendable () async -> Void {
+        guard case .function(let fn)? = f else { return {} }
+        return { [interp] in await interp.performAsync(fn) }
+    }
 
     func action(_ f: KV?) -> () -> Void {
         guard case .function(let fn)? = f else { return {} }
@@ -468,15 +550,18 @@ struct KRenderer {
     }
 
     func doubleBinding(_ b: KBinding) -> Binding<Double> {
-        let isInt: Bool = { if case .int = b.get() { return true }; return false }()
-        return Binding(get: { b.get().asDouble ?? 0 }, set: { b.set(isInt ? .int(Int($0.rounded())) : .double($0)) })
+        Binding(get: {
+            let old = b.get().asDouble ?? 0
+            return old.isFinite ? old : 0
+        }, set: { value in
+            guard value.isFinite else { return }
+            if case .int = b.get() {
+                if let whole = Int(exactly: value.rounded()) { b.set(.int(whole)) }
+            } else { b.set(.double(value)) }
+        })
     }
 
-    func range(_ v: KV?) -> ClosedRange<Double>? {
-        guard case .range(let lo, let hi, let closed)? = v, let l = lo.asDouble, var h = hi.asDouble else { return nil }
-        if !closed, case .int = hi { h -= 1 }
-        return l...max(l, h)
-    }
+    func range(_ v: KV?) -> ClosedRange<Double>? { KSliderRange.bounds(v) }
 
     // MARK: Text
 
@@ -565,10 +650,11 @@ struct KRenderer {
             }
             return AnyView(Toggle(isOn: boolBinding(b)) { renderContent(a.lastFunction) })
         case "Slider":
-            let b = binding(a["value"]) ?? .constant(.double(0))
-            let r = range(a["in"]) ?? 0...1
-            if let step = a["step"]?.asDouble { return AnyView(Slider(value: doubleBinding(b), in: r, step: step)) }
-            return AnyView(Slider(value: doubleBinding(b), in: r))
+            guard let b = binding(a["value"]), let limits = KSliderRange(a) else {
+                return AnyView(KErrorView(message: "Use a numeric slider with increasing bounds and a positive step."))
+            }
+            if let step = limits.step { return AnyView(Slider(value: limits.binding(b), in: limits.range, step: step)) }
+            return AnyView(Slider(value: limits.binding(b), in: limits.range))
         case "Stepper":
             return stepper(a)
         case "TextField", "SecureField":
@@ -587,6 +673,7 @@ struct KRenderer {
         case "ProgressView":
             if let v = a["value"]?.asDouble {
                 let total = a["total"]?.asDouble ?? 1
+                guard total.isFinite, total > 0, v.isFinite else { return AnyView(ProgressView()) }
                 if let t = a.first.flatMap({ if case .string(let s) = $0 { return s }; return nil }) {
                     return AnyView(ProgressView(t, value: min(max(v, 0), total), total: total))
                 }
@@ -597,7 +684,8 @@ struct KRenderer {
         case "Gauge":
             let v = a["value"]?.asDouble ?? 0
             let r = range(a["in"]) ?? 0...1
-            return AnyView(Gauge(value: v, in: r) { renderContent(a.lastFunction) })
+            let safe = v.isFinite ? min(max(v, r.lowerBound), r.upperBound) : r.lowerBound
+            return AnyView(Gauge(value: safe, in: r) { renderContent(a.lastFunction) })
         case "Link":
             // `Link(destination:) { … }` and `Link(destination:label:)` draw their label; only
             // `Link("Title", destination:)` has a title. Reading `a.first` as the title in the label
@@ -743,7 +831,18 @@ struct KRenderer {
             return AnyView(EmptyView())
             #endif
         case "ShareLink":
-            return AnyView(Label(string(a.first) ?? "Share", systemImage: "square.and.arrow.up"))
+            // Sharing is always initiated and completed by the user through
+            // the native sheet. Restrict interpreted data to text or a
+            // public web link. Never resolve a local path or file URL.
+            let title = a.firstIsUnlabeled ? (string(a.first) ?? "Share") : "Share"
+            if case .string(let text)? = a["item"], !text.isEmpty, text.utf8.count <= 65_536 {
+                return AnyView(ShareLink(item: text) { Label(title, systemImage: "square.and.arrow.up") })
+            }
+            if case .native(.url(let url))? = a["item"], url.scheme?.lowercased() == "https",
+               url.host != nil, url.user == nil, url.password == nil, url.absoluteString.utf8.count <= 4096 {
+                return AnyView(ShareLink(item: url.absoluteString) { Label(title, systemImage: "square.and.arrow.up") })
+            }
+            return AnyView(Label(title, systemImage: "square.and.arrow.up").foregroundStyle(.secondary))
         case "TimelineView":
             let fn = a.lastFunction
             var interval = 1.0
@@ -816,12 +915,33 @@ struct KRenderer {
         let isInt: Bool = { if case .int = b.get() { return true }; return false }()
         let r = range(a["in"])
         let label: AnyView = title.map { AnyView(Text($0)) } ?? renderContent(a.lastFunction)
+        guard step.isFinite, step > 0, a["in"] == nil || r != nil else {
+            return AnyView(KErrorView(message: "Check the step and the lower and upper values."))
+        }
         if isInt {
-            let ib = Binding<Int>(get: { b.get().asInt ?? 0 }, set: { b.set(.int($0)) })
-            if let r {
-                return AnyView(Stepper(value: ib, in: Int(r.lowerBound)...Int(r.upperBound), step: Int(step)) { label })
+            guard let stride = Int(exactly: step), stride > 0, stride <= Int.max / 4 else {
+                return AnyView(KErrorView(message: "Use a positive whole number for the increment."))
             }
-            return AnyView(Stepper(value: ib, step: Int(step)) { label })
+            // An interpreted number can cover the entire Int range. Use
+            // reporting arithmetic so even the first tap at an edge is safe.
+            let low: Int, high: Int
+            if let r {
+                guard let l = Int(exactly: r.lowerBound), let h = Int(exactly: r.upperBound) else {
+                    return AnyView(KErrorView(message: "Use whole numbers for the limits."))
+                }
+                low = l; high = h
+            } else { low = .min; high = .max }
+            func change(_ delta: Int) {
+                guard case .int(let current) = b.get() else { return }
+                let (next, overflow) = current.addingReportingOverflow(delta)
+                if !overflow, next >= low, next <= high { b.set(.int(next)) }
+            }
+            let current = b.get().asInt ?? 0
+            let (above, plusOverflow) = current.addingReportingOverflow(stride)
+            let (below, minusOverflow) = current.subtractingReportingOverflow(stride)
+            let increase: (() -> Void)? = plusOverflow || above > high ? nil : { change(stride) }
+            let decrease: (() -> Void)? = minusOverflow || below < low ? nil : { change(-stride) }
+            return AnyView(Stepper(onIncrement: increase, onDecrement: decrease) { label })
         }
         let db = doubleBinding(b)
         if let r { return AnyView(Stepper(value: db, in: r, step: step) { label }) }
@@ -1033,19 +1153,25 @@ struct KRenderer {
         if let s = (a["url"] ?? a.first)?.asString { url = URL(string: s) }
         let contentFn = a["content"] ?? a.unlabeledFunction(0)
         let placeholderFn = a["placeholder"]
-        guard let contentFn else { return AnyView(AsyncImage(url: url)) }
-        if placeholderFn != nil || closureParamCount(contentFn) == 1 && placeholderFn != nil {
-            return AnyView(AsyncImage(url: url) { image in
-                renderContent(contentFn, [.view(.image(image))])
-            } placeholder: {
-                renderContent(placeholderFn)
-            })
-        }
-        return AnyView(AsyncImage(url: url) { phase in
-            switch phase {
-            case .success(let image): renderContent(contentFn, [.native(.asyncPhase("success", KRef(image)))])
-            case .failure: renderContent(contentFn, [.native(.asyncPhase("failure", KRef(nil)))])
-            default: renderContent(contentFn, [.native(.asyncPhase("empty", KRef(nil)))])
+        return AnyView(KilnRemoteImage(url: url, network: interp.network) { phase in
+            if let contentFn {
+                if placeholderFn != nil {
+                    if case .success(let image) = phase {
+                        renderContent(contentFn, [.view(.image(image))])
+                    } else {
+                        renderContent(placeholderFn)
+                    }
+                } else {
+                    switch phase {
+                    case .success(let image): renderContent(contentFn, [.native(.asyncPhase("success", KRef(image)))])
+                    case .failure: renderContent(contentFn, [.native(.asyncPhase("failure", KRef(nil)))])
+                    default: renderContent(contentFn, [.native(.asyncPhase("empty", KRef(nil)))])
+                    }
+                }
+            } else if let image = phase.image {
+                image
+            } else {
+                Color.secondary.opacity(0.15)
             }
         })
     }
@@ -1280,11 +1406,10 @@ struct KArgs {
 /// The concrete shape types, so `strokeBorder` (InsettableShape only) works.
 /// A Shape struct written in the interpreted code: its `path(in:)` runs there.
 struct KUserShape: Shape {
-    let value: KStructValue
-    let interp: KInterpreter
+    private let render: @MainActor @Sendable (CGRect) -> Path
 
-    nonisolated func path(in rect: CGRect) -> Path {
-        MainActor.assumeIsolated {
+    @MainActor init(value: KStructValue, interp: KInterpreter) {
+        self.render = { rect in
             guard let m = value.type.method("path") else { return Path(rect) }
             let ctx = KSelfContext(type: value.type, location: .box(KBox(.structV(value))))
             let r = KV.native(.rect(rect.minX, rect.minY, rect.width, rect.height))
@@ -1296,6 +1421,13 @@ struct KUserShape: Shape {
             }
             return Path()
         }
+    }
+
+    nonisolated func path(in rect: CGRect) -> Path {
+        // SwiftUI can ask for geometry on a rendering worker. The live
+        // interpreter is main-actor bound. Never synchronously hop to it.
+        guard Thread.isMainThread else { return Path(rect) }
+        return MainActor.assumeIsolated { render(rect) }
     }
 }
 

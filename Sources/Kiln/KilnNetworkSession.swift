@@ -26,6 +26,9 @@ public final class KilnNetworkSession {
     /// First uncaught interpreter error for this render. The callback runs
     /// after the current view update, and is discarded on cancellation.
     public var onRuntimeError: (@MainActor (String) -> Void)?
+    /// The time `Date()` and `Date.now` give the program; nil is the real time. A host drawing
+    /// a program ahead of when it is shown, as WidgetKit does a timeline entry, sets it.
+    public var now: Date?
     private var reportedFailure = false
     private var console = ""
     private var pendingPublish = false
@@ -61,7 +64,8 @@ public final class KilnNetworkSession {
         refused = onStorageLimit
     }
 
-    convenience init() { self.init(review: nil) }
+    /// The plain session `Kiln.run(_:)` uses, for a host that only needs to set `now`.
+    public convenience init() { self.init(review: nil) }
 
     private init(review: Approval?) {
         self.review = review

@@ -584,11 +584,11 @@ enum KBuiltins {
             if let s = arg("uuidString")?.asString { return UUID(uuidString: s).map { .native(.uuid($0)) } ?? .nilValue }
             return .native(.uuid(UUID()))
         case "Date":
-            if let s = arg("timeIntervalSinceNow")?.asDouble { return .native(.date(Date(timeIntervalSinceNow: s))) }
+            if let s = arg("timeIntervalSinceNow")?.asDouble { return .native(.date((interp.network.now ?? Date()).addingTimeInterval(s))) }
             if let s = arg("timeIntervalSince1970")?.asDouble { return .native(.date(Date(timeIntervalSince1970: s))) }
             if let s = arg("timeIntervalSinceReferenceDate")?.asDouble { return .native(.date(Date(timeIntervalSinceReferenceDate: s))) }
             if let s = arg("timeInterval")?.asDouble, case .native(.date(let d))? = arg("since") { return .native(.date(d.addingTimeInterval(s))) }
-            return .native(.date(Date()))
+            return .native(.date(interp.network.now ?? Date()))
         case "URL":
             if let s = arg("string")?.asString { return URL(string: s).map { .native(.url($0)) } ?? .nilValue }
             if let s = arg("fileURLWithPath")?.asString { return .native(.url(URL(fileURLWithPath: s))) }
@@ -679,6 +679,9 @@ enum KBuiltins {
             return .native(.animation(KRef(.default)))
         case "Alert":
             return .tuple(args, labels)
+        case "EdgeInsets":
+            // Read by name where it is used (padding), so the labels travel with the values.
+            return .tuple(args, labels)
         case "Binding":
             if case .function(let g)? = arg("get"), case .function(let s)? = arg("set") {
                 return .binding(KBinding(get: { (try? interp.call(g, [], [])) ?? .nilValue },
@@ -691,8 +694,17 @@ enum KBuiltins {
             return .native(.timer(KRef(KTimerBox())))
         case "Measurement":
             return first ?? .nilValue
-        case "Locale", "TimeZone":
+        case "Locale":
             return .native(.object(name, KRef(NSObject())))
+        case "TimeZone":
+            // TimeZone(identifier:) is nil for an unknown identifier, as in Swift.
+            if let identifier = arg("identifier")?.asString {
+                return NSTimeZone(name: identifier).map { .native(.object(name, KRef($0))) } ?? .nilValue
+            }
+            if let seconds = arg("secondsFromGMT")?.asInt {
+                return .native(.object(name, KRef(NSTimeZone(forSecondsFromGMT: seconds))))
+            }
+            return .native(.object(name, KRef(NSTimeZone.local as NSTimeZone)))
         case "JSONDecoder":
             return .native(.object(name, KRef(KDecoderBox())))
         case "JSONEncoder":
@@ -795,8 +807,11 @@ enum KBuiltins {
             if name == "current" || name == "autoupdatingCurrent" { return .native(.object("Calendar", KRef(Calendar.current as NSCalendar))) }
         case "DispatchQueue":
             if name == "main" { return .native(.object("DispatchQueue", KRef(DispatchQueue.main))) }
-        case "Locale", "TimeZone":
+        case "Locale":
             if name == "current" { return .native(.object(typeName, KRef(NSObject()))) }
+        case "TimeZone":
+            if name == "current" || name == "autoupdatingCurrent" { return .native(.object(typeName, KRef(NSTimeZone.local as NSTimeZone))) }
+            if name == "gmt" { return .native(.object(typeName, KRef(NSTimeZone(forSecondsFromGMT: 0)))) }
         case "UIScreen":
             if name == "main" { return .native(.object("UIScreen", KRef(NSObject()))) }
         case "AnyTransition":
@@ -935,7 +950,7 @@ enum KBuiltins {
         case ("AnyTransition", _):
             return .native(.transition(name, args))
         case ("Date", "now"):
-            return .native(.date(Date()))
+            return .native(.date(interp.network.now ?? Date()))
         case ("String", "init"), ("Int", "init"), ("Double", "init"):
             return try construct(typeName, args, labels, interp, line)
         case ("DispatchQueue", "global"):
@@ -1082,7 +1097,7 @@ enum KBuiltins {
             if name == "hashValue" { return .int(u.hashValue) }
         case .date(let d):
             switch name {
-            case "timeIntervalSinceNow": return .double(d.timeIntervalSinceNow)
+            case "timeIntervalSinceNow": return .double(d.timeIntervalSince(interp.network.now ?? Date()))
             case "timeIntervalSince1970": return .double(d.timeIntervalSince1970)
             case "timeIntervalSinceReferenceDate": return .double(d.timeIntervalSinceReferenceDate)
             case "description": return .string(d.description)
@@ -1145,6 +1160,8 @@ enum KBuiltins {
             case ("UIScreen", "main"): return .native(n)
             case ("DateFormatter", "dateFormat"): return .string((ref.value as! DateFormatter).dateFormat ?? "")
             case ("Locale", "identifier"): return .string(Locale.current.identifier)
+            case ("TimeZone", "identifier"): return .string((ref.value as! NSTimeZone).name)
+            case ("DateFormatter", "timeZone"): return .native(.object("TimeZone", KRef((ref.value as! DateFormatter).timeZone as NSTimeZone)))
             default: break
             }
         case .timer(let t):
@@ -1168,6 +1185,9 @@ enum KBuiltins {
             (ref.value as! DateFormatter).timeStyle = dateStyle(value); return true
         case ("DateFormatter", "dateFormat"):
             (ref.value as! DateFormatter).dateFormat = value.asString; return true
+        case ("DateFormatter", "timeZone"):
+            if case .native(.object("TimeZone", let zone)) = value { (ref.value as! DateFormatter).timeZone = zone.value as! NSTimeZone as TimeZone }
+            return true
         case ("NumberFormatter", "numberStyle"):
             if case .native(.implicit(let s, _)) = value {
                 let f = ref.value as! NumberFormatter
@@ -1846,6 +1866,18 @@ enum KBuiltins {
                 interp.network.setPreference(nil, forKey: "kiln." + (arg("forKey")?.asString ?? "")); return .void
             case ("Calendar", _):
                 return try calendarMethod(name, args, labels, interp, line)
+            case ("TimeZone", "secondsFromGMT"):
+                let zone = ref.value as! NSTimeZone
+                if case .native(.date(let d))? = arg("for") ?? args.first { return .int(zone.secondsFromGMT(for: d)) }
+                return .int(zone.secondsFromGMT)
+            case ("TimeZone", "abbreviation"):
+                let zone = ref.value as! NSTimeZone
+                if case .native(.date(let d))? = arg("for") ?? args.first { return zone.abbreviation(for: d).map { .string($0) } ?? .nilValue }
+                return zone.abbreviation.map { .string($0) } ?? .nilValue
+            case ("TimeZone", "isDaylightSavingTime"):
+                let zone = ref.value as! NSTimeZone
+                if case .native(.date(let d))? = arg("for") ?? args.first { return .bool(zone.isDaylightSavingTime(for: d)) }
+                return .bool(zone.isDaylightSavingTime)
             case ("DateFormatter", "string"):
                 if case .native(.date(let d))? = arg("from") ?? args.first { return .string((ref.value as! DateFormatter).string(from: d)) }
                 return .string("")
